@@ -89,14 +89,24 @@ def _has_word(text: str, term: str) -> bool:
 
 
 SURFACE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
-    "tv": ("tv", "television", "screen", "monitor", "display"),
-    "television": ("tv", "television", "screen"),
-    "monitor": ("monitor", "screen", "display", "computer"),
-    "screen": ("screen", "tv", "monitor", "display"),
-    "display": ("display", "screen", "monitor"),
-    "wall": ("wall", "walls"),
-    "poster": ("poster", "picture", "frame"),
-    "billboard": ("billboard", "hoarding", "signboard"),
+    "tv": ("tv", "television", "screen", "monitor", "display", "شاشة", "شاشه", "تلفزيون", "تليفزيون"),
+    "television": ("tv", "television", "screen", "شاشة", "شاشه", "تلفزيون", "تليفزيون"),
+    "monitor": ("monitor", "screen", "display", "computer", "مونيتور", "شاشة", "شاشه"),
+    "screen": ("screen", "tv", "monitor", "display", "شاشة", "شاشه"),
+    "display": ("display", "screen", "monitor", "شاشة", "شاشه"),
+    "wall": ("wall", "walls", "حائط", "حيطة", "جدار"),
+    "poster": ("poster", "picture", "frame", "بوستر", "ملصق", "صورة", "صوره"),
+    "billboard": ("billboard", "hoarding", "signboard", "advertising board", "outdoor sign", "لوحة اعلانات", "لوحة إعلانات", "لوحه اعلانات", "يافطة", "يفطة"),
+    "signboard": ("signboard", "billboard", "advertising sign", "road sign", "لوحة اعلانات", "يافطة", "يفطة"),
+    "whiteboard": ("whiteboard", "dry erase board", "سبورة بيضاء", "سبوره بيضاء"),
+    "blackboard": ("blackboard", "chalkboard", "سبورة", "سبوره"),
+    "laptop": ("laptop", "notebook computer", "كمبيوتر محمول", "لاب توب"),
+    "tablet": ("tablet", "ipad", "تابلت"),
+    "phone": ("phone", "cell phone", "smartphone", "mobile phone", "موبايل", "هاتف", "تليفون"),
+    "cell phone": ("cell phone", "phone", "smartphone", "mobile phone", "موبايل", "هاتف", "تليفون"),
+    "book": ("book", "book cover", "كتاب", "غلاف كتاب"),
+    "door": ("door", "باب"),
+    "window": ("window", "نافذة", "شباك"),
 }
 
 # Agent 1 is a general object detector. Only these approximately planar objects
@@ -105,7 +115,7 @@ SURFACE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
 PLACEMENT_SURFACE_TYPES = frozenset({
     "tv", "television", "monitor", "screen", "display", "laptop", "tablet",
     "cell phone", "phone", "billboard", "poster", "signboard", "wall",
-    "picture", "frame", "book", "door", "window",
+    "picture", "frame", "book", "door", "window", "whiteboard", "blackboard", "sign",
 })
 
 
@@ -553,7 +563,6 @@ class AdPlacerAgent:
         persistent_text = scene_sections.get("persistent objects", "")
 
         candidates: List[SurfaceCandidate] = []
-        requested_types = self._requested_surface_types(user_prompt)
         for idx, surf in enumerate(agent1.get("detected_surfaces") or []):
             if not isinstance(surf, dict):
                 continue
@@ -563,17 +572,6 @@ class AdPlacerAgent:
             surface_type = str(roi.get("surface_type", "unknown")).strip().lower()
             if surface_type not in PLACEMENT_SURFACE_TYPES:
                 continue
-            if requested_types:
-                  matches_requested = any(
-                    surface_type == requested
-                    or surface_type in SURFACE_SYNONYMS.get(requested, ())
-                    or requested in SURFACE_SYNONYMS.get(surface_type, ())
-                    for requested in requested_types
-                  )
-
-                  if not matches_requested:
-                    continue 
-
             if confidence < self.cfg.min_confidence:
                 logger.info("Skip %s: confidence %.2f < %.2f", object_id, confidence, self.cfg.min_confidence)
                 continue

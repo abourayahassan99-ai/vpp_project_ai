@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from agents.agent_1_frame_selector.agent import FrameSelectorAgent
 from agents.agent_2_context_analyzer.agent import ContextAnalyzerAgent
-from agents.agent_3_ad_placer.agent import AdPlacerAgent, PLACEMENT_SURFACE_TYPES
+from agents.agent_3_ad_placer.agent import AdPlacerAgent, PLACEMENT_SURFACE_TYPES, SURFACE_SYNONYMS
 from agents.agent_3_ad_placer.schemas import AdPlacerConfig
 from agents.agent_3_ad_placer.tracking import FrameSource
 
@@ -46,7 +46,7 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 class PlacementRequest(BaseModel):
     mode: Literal["direct", "recommendation"] = Field(
-        description="direct applies the prompt to the best candidate; recommendation locks to the selected candidate."
+        description="direct resolves the prompt against detected surfaces; recommendation locks to the selected candidate."
     )
     selected_surface_id: Optional[str] = Field(
         default=None,
@@ -54,7 +54,7 @@ class PlacementRequest(BaseModel):
     )
     prompt: Optional[str] = Field(
         default=None,
-        description="Optional placement preference/instruction passed to Agent 3."
+        description="Natural-language target preference used to select a detected surface in direct mode."
     )
 
 
@@ -158,10 +158,76 @@ def _make_recommendation_previews(
     return results
 
 
+def _candidate_bbox(candidate):
+    points = np.asarray(candidate.quad, dtype=np.float32).reshape(-1, 2)
+    return float(points[:, 0].min()), float(points[:, 1].min()), float(points[:, 0].max()), float(points[:, 1].max())
+
+
+def _same_screen_region(a, b) -> bool:
+    """Detect duplicate labels/track IDs that refer to the same physical display rectangle."""
+    ax0, ay0, ax1, ay1 = _candidate_bbox(a)
+    bx0, by0, bx1, by1 = _candidate_bbox(b)
+    aw, ah = max(1.0, ax1 - ax0), max(1.0, ay1 - ay0)
+    bw, bh = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
+    intersection = max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
+    union = aw * ah + bw * bh - intersection
+    if union > 0 and intersection / union >= 0.45:
+        return True
+    scale = max(1.0, min(max(aw, ah), max(bw, bh)))
+    center_a = np.asarray([(ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5])
+    center_b = np.asarray([(bx0 + bx1) * 0.5, (by0 + by1) * 0.5])
+    area_ratio = (aw * ah) / max(bw * bh, 1.0)
+    return float(np.linalg.norm(center_a - center_b)) < 0.12 * scale and 0.5 <= area_ratio <= 2.0
+
+
+def _deduplicate_prompt_screens(candidates: list, prompt: str = "") -> list:
+    """Collapse overlapping TV/laptop labels for one physical screen before left-to-right counting."""
+    screen_types = {"tv", "television", "monitor", "screen", "display", "billboard", "signboard", "laptop", "tablet"}
+    screens = [c for c in candidates if str(c.surface_type).strip().lower() in screen_types]
+    if not screens:
+        return candidates
+    non_screens = [c for c in candidates if str(c.surface_type).strip().lower() not in screen_types]
+    requested = set(AdPlacerAgent._requested_surface_types(prompt))
+
+    def rank(candidate):
+        kind = str(candidate.surface_type).strip().lower()
+        if kind in requested:
+            kind_priority = 3
+        elif kind == "laptop" and not ({"laptop", "tablet"} & requested):
+            kind_priority = 1
+        else:
+            kind_priority = 2
+        return kind_priority, float(candidate.confidence), float(candidate.score)
+
+    unique = []
+    for candidate in sorted(screens, key=rank, reverse=True):
+        if not any(_same_screen_region(candidate, existing) for existing in unique):
+            unique.append(candidate)
+    return unique + non_screens
+
+
 def _prompt_candidate_payload(candidates: list, frame_w: int, frame_h: int) -> list:
+    display_names = {"tv", "television", "monitor", "screen", "display", "laptop", "tablet", "billboard", "signboard"}
+    displays = [c for c in candidates if str(c.surface_type).strip().lower() in display_names]
+    displays.sort(key=lambda c: float(np.asarray(c.quad, dtype=np.float32)[:, 0].mean()))
+    display_order = {str(c.object_id): index + 1 for index, c in enumerate(displays)}
+    # Present candidates in visual order, not Agent 3's suitability order; its score is
+    # only a tie-breaker and must not prime the language model toward the first item.
+    visual_order = sorted(
+        candidates,
+        key=lambda c: (
+            float(np.asarray(c.quad, dtype=np.float32)[:, 1].mean()),
+            float(np.asarray(c.quad, dtype=np.float32)[:, 0].mean()),
+            str(c.object_id),
+        ),
+    )
     payload = []
-    for candidate in candidates:
+    for candidate in visual_order:
         center = np.asarray(candidate.quad, dtype=np.float32).mean(axis=0)
+        x_ratio = float(center[0] / max(frame_w, 1))
+        y_ratio = float(center[1] / max(frame_h, 1))
+        horizontal = "left" if x_ratio < 0.38 else "right" if x_ratio > 0.62 else "center"
+        vertical = "upper" if y_ratio < 0.38 else "lower" if y_ratio > 0.62 else "middle"
         payload.append({
             "candidate_id": str(candidate.object_id),
             "surface_type": candidate.surface_type,
@@ -169,10 +235,363 @@ def _prompt_candidate_payload(candidates: list, frame_w: int, frame_h: int) -> l
             "detection_confidence": round(float(candidate.confidence), 3),
             "area_ratio": round(float(candidate.area_ratio), 5),
             "frame_id": candidate.frame_id,
-            "center_x_ratio": round(float(center[0] / max(frame_w, 1)), 3),
-            "center_y_ratio": round(float(center[1] / max(frame_h, 1)), 3),
+            "center_x_ratio": round(x_ratio, 3),
+            "center_y_ratio": round(y_ratio, 3),
+            "position_in_frame": f"{vertical}-{horizontal}",
+            "screen_order_from_left": display_order.get(str(candidate.object_id)),
+            "visual_description": "",
+            "frame_context": "",
+            "nearby_objects": [],
+            "visible_color_ratios": {},
         })
     return payload
+
+
+def _enrich_prompt_candidates(candidates: list, video_path: Path, agent2, agent2_result: dict,
+                              frame_w: int, frame_h: int, agent1_data: Optional[dict] = None,
+                              generate_captions: bool = True) -> list:
+    """Add per-surface visual evidence so prompt grounding is not driven by Agent 3 score."""
+    payload = _prompt_candidate_payload(candidates, frame_w, frame_h)
+    by_id = {item["candidate_id"]: item for item in payload}
+    descriptions = [d for d in (agent2_result or {}).get("frame_descriptions", []) if isinstance(d, dict)]
+    detected = (agent1_data or {}).get("detected_surfaces", [])
+
+    def _nearby_evidence(candidate):
+        center = np.asarray(candidate.quad, dtype=np.float32).mean(axis=0)
+        nearby = []
+        for obj in detected:
+            if not isinstance(obj, dict) or str(obj.get("object_id")) == str(candidate.object_id):
+                continue
+            trajectory = obj.get("trajectory") or []
+            observation = min(
+                (t for t in trajectory if isinstance(t, dict) and t.get("polygon")),
+                key=lambda t: abs(int(t.get("frame_id", 0)) - int(candidate.frame_id)),
+                default=None,
+            )
+            if observation is not None and abs(int(observation.get("frame_id", 0)) - int(candidate.frame_id)) <= 30:
+                points = np.asarray(observation["polygon"], dtype=np.float32).reshape(-1, 2)
+            else:
+                points = np.asarray((obj.get("roi") or {}).get("polygon_points", []), dtype=np.float32).reshape(-1, 2)
+            if len(points) < 3:
+                continue
+            other_center = points.mean(axis=0)
+            dx, dy = float(other_center[0] - center[0]), float(other_center[1] - center[1])
+            distance = float(np.hypot(dx / max(frame_w, 1), dy / max(frame_h, 1)))
+            if distance > 0.28:
+                continue
+            relation = "left" if abs(dx) > abs(dy) and dx < 0 else "right" if abs(dx) > abs(dy) else "above" if dy < 0 else "below"
+            label = str((obj.get("roi") or {}).get("surface_type", "object"))
+            nearby.append((distance, f"{label} {relation}"))
+        return [description for _, description in sorted(nearby)[:5]]
+
+    for candidate in candidates:
+        item = by_id.get(str(candidate.object_id))
+        if item is not None:
+            item["nearby_objects"] = _nearby_evidence(candidate)
+    try:
+        with FrameSource(video_path) as source:
+            # Cap image-caption calls on CPU; include the best-scoring candidates as well as
+            # every display so user-described contents and positions have visual evidence.
+            display_ids = {str(c.object_id) for c in candidates
+                           if str(c.surface_type).strip().lower() in {
+                               "tv", "television", "monitor", "screen", "display", "laptop",
+                               "tablet", "billboard", "signboard", "poster", "picture", "frame",
+                           }}
+            chosen = []
+            visual_order = sorted(
+                candidates,
+                key=lambda c: (
+                    float(np.asarray(c.quad, dtype=np.float32)[:, 1].mean()),
+                    float(np.asarray(c.quad, dtype=np.float32)[:, 0].mean()),
+                ),
+            )
+            for c in visual_order:
+                if str(c.object_id) in display_ids or len(chosen) < 4:
+                    chosen.append(c)
+                if len(chosen) >= (4 if generate_captions else 8):
+                    break
+            for candidate_index, candidate in enumerate(chosen, start=1):
+                item = by_id.get(str(candidate.object_id))
+                if item is None:
+                    continue
+                if descriptions:
+                    nearest = min(descriptions, key=lambda d: abs(int(d.get("frame_number", 0)) - candidate.frame_id))
+                    item["frame_context"] = str(nearest.get("caption", ""))[:240]
+                frame = source.read(candidate.frame_id, candidate.timestamp_sec)
+                if frame is None:
+                    continue
+                quad = np.asarray(candidate.quad, dtype=np.float32).reshape(4, 2)
+                out_w = out_h = 256
+                dst = np.asarray([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype=np.float32)
+                matrix = cv2.getPerspectiveTransform(quad, dst)
+                crop = cv2.warpPerspective(frame, matrix, (out_w, out_h))
+                hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+                hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+                color_masks = {
+                    "red": (((hue <= 10) | (hue >= 170)) & (sat >= 70) & (val >= 45)),
+                    "orange": ((hue >= 11) & (hue <= 24) & (sat >= 65) & (val >= 55)),
+                    "yellow": ((hue >= 25) & (hue <= 35) & (sat >= 60) & (val >= 55)),
+                    "green": ((hue >= 36) & (hue <= 88) & (sat >= 55) & (val >= 45)),
+                    "blue": ((hue >= 89) & (hue <= 130) & (sat >= 55) & (val >= 40)),
+                    "purple": ((hue >= 131) & (hue <= 165) & (sat >= 50) & (val >= 40)),
+                    "white": ((sat <= 55) & (val >= 185)),
+                    "black": (val <= 48),
+                }
+                item["visible_color_ratios"] = {
+                    color: round(float(np.count_nonzero(mask)) / float(mask.size), 3)
+                    for color, mask in color_masks.items()
+                }
+                if generate_captions and agent is not None and hasattr(agent, "scene_classifier"):
+                    try:
+                        print(f"[PROMPT] Captioning candidate {candidate.object_id} ({candidate_index}/{len(chosen)})...")
+                        item["visual_description"] = agent.scene_classifier.generate_caption(
+                            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                        )[:240]
+                        print(f"[PROMPT] Candidate {candidate.object_id} caption ready.")
+                    except Exception:
+                        pass
+    except Exception:
+        # Agent 2 still receives geometry, Agent 1 labels and full-frame captions.
+        pass
+    return payload
+
+
+def _prompt_color(prompt: str) -> Optional[str]:
+    text = prompt.lower()
+    colors = {
+        "red": ("red", "أحمر", "احمر", "حمراء", "حمرا"),
+        "orange": ("orange", "برتقالي", "برتقانية", "برتقاني"),
+        "yellow": ("yellow", "أصفر", "اصفر", "صفراء", "صفرا"),
+        "green": ("green", "أخضر", "اخضر", "خضراء", "خضرا"),
+        "blue": ("blue", "أزرق", "ازرق", "زرقاء", "زرقا"),
+        "purple": ("purple", "violet", "بنفسجي", "موف"),
+        "white": ("white", "أبيض", "ابيض", "بيضاء", "بيضا"),
+        "black": ("black", "أسود", "اسود", "سوداء", "سودا"),
+    }
+    for color, words in colors.items():
+        if any((word in text) if not word.isascii() else re.search(rf"\b{re.escape(word)}\b", text)
+               for word in words):
+            return color
+    return None
+
+
+def _prompt_requires_visual_caption(prompt: str) -> bool:
+    """Only run costly crop captioning when the prompt describes screen contents/context."""
+    tokens = re.findall(r"[a-z0-9]+|[\u0600-\u06ff]+", prompt.lower())
+    neutral = {
+        "please", "put", "place", "add", "insert", "show", "use", "apply", "render", "display",
+        "ad", "ads", "advertisement", "advertisements", "product", "it", "this", "that", "the", "a", "an",
+        "on", "onto", "in", "at", "to", "of", "and", "my", "for", "here", "there",
+        "left", "right", "center", "middle", "upper", "lower", "top", "bottom", "first", "second", "third",
+        "leftmost", "rightmost", "1st", "2nd", "3rd",
+        "red", "orange", "yellow", "green", "blue", "purple", "violet", "white", "black",
+        "is", "are", "please",
+        "حط", "حطي", "ضع", "ضعي", "خلي", "خلّي", "حطوا", "اعرض", "عرض", "ضيف", "ضيفي",
+        "الإعلان", "الاعلان", "اعلان", "إعلان", "على", "علي", "في", "فوق", "تحت", "اليمين", "يمين",
+        "الشمال", "شمال", "اليسار", "يسار", "الوسط", "منتصف", "الأولى", "الاولى", "الأول", "الاول",
+        "الثانية", "التانية", "الثاني", "التاني", "الثالثة", "التالتة", "الثالث", "التالت",
+        "أحمر", "احمر", "حمراء", "حمرا", "برتقالي", "برتقانية", "برتقاني", "أصفر", "اصفر", "صفراء", "صفرا",
+        "أخضر", "اخضر", "خضراء", "خضرا", "أزرق", "ازرق", "زرقاء", "زرقا", "بنفسجي", "موف", "أبيض", "ابيض",
+        "بيضاء", "بيضا", "أسود", "اسود", "سوداء", "سودا",
+    }
+    neutral.update(word for synonyms in SURFACE_SYNONYMS.values() for phrase in synonyms for word in phrase.lower().split())
+    return any(token not in neutral for token in tokens)
+
+
+def _deterministic_prompt_match(prompt: str, candidates: list, payload: list, allow_color_only: bool = True):
+    """Resolve strong color/position/type cues before asking the language model to rank semantics."""
+    if not candidates:
+        return None, None
+    text = prompt.lower()
+    by_id = {str(item["candidate_id"]): item for item in payload}
+    display_types = {"tv", "television", "monitor", "screen", "display", "laptop", "tablet", "billboard", "signboard"}
+    mentions_display = any(term in text for term in (
+        "screen", "monitor", "display", "tv", "television", "billboard", "signboard",
+        "advertising board", "outdoor sign", "digital signage",
+        "شاشة", "شاشه", "تلفزيون", "تليفزيون", "مونيتور", "لوحة اعلانات", "لوحة إعلانات", "يافطة", "يفطة",
+    ))
+    pool = [c for c in candidates if not mentions_display or c.surface_type.strip().lower() in display_types]
+    if not pool:
+        pool = list(candidates)
+
+    requested = AdPlacerAgent._requested_surface_types(prompt)
+    type_match = not requested
+    if requested:
+        typed = []
+        for candidate in pool:
+            surface = candidate.surface_type.strip().lower()
+            if any(
+                surface == target
+                or surface in AdPlacerAgent._requested_surface_types(target)
+                or target in AdPlacerAgent._requested_surface_types(surface)
+                or (target in {"tv", "television", "monitor", "screen", "display", "billboard"}
+                    and surface in display_types)
+                for target in requested
+            ):
+                typed.append(candidate)
+        if typed:
+            pool = typed
+            type_match = True
+
+    color = _prompt_color(prompt)
+    color_match = color is None
+    if color and type_match:
+        ratios = [(float(by_id.get(str(c.object_id), {}).get("visible_color_ratios", {}).get(color, 0)), c)
+                  for c in pool]
+        best_ratio = max((ratio for ratio, _ in ratios), default=0.0)
+        if best_ratio >= 0.12:
+            pool = [c for ratio, c in ratios if ratio >= max(0.10, best_ratio - 0.06)]
+            color_match = True
+
+    ordered = sorted(pool, key=lambda c: float(np.asarray(c.quad, dtype=np.float32)[:, 0].mean()))
+    horizontal = None
+    if any(term in text for term in ("leftmost", "left-hand", "left side", "on the left", "left screen", "left monitor", "at the left", "الشمال", "اليسار", "شمال", "يسار")):
+        horizontal = "left"
+    elif any(term in text for term in ("rightmost", "right-hand", "right side", "on the right", "right screen", "right monitor", "at the right", "اليمين", "يمين")):
+        horizontal = "right"
+    elif any(term in text for term in ("center", "central", "middle screen", "middle monitor", "وسط الشاشة", "الوسط", "في النص", "منتصف")):
+        horizontal = "center"
+    vertical = None
+    if any(term in text for term in ("topmost", "upper", "top screen", "above", "على فوق", "فوق", "الأعلى", "الاعلى")):
+        vertical = "top"
+    elif any(term in text for term in ("bottommost", "lower", "bottom screen", "below", "تحت", "الأسفل", "الاسفل")):
+        vertical = "bottom"
+    elif "middle" in text or "منتصف" in text:
+        vertical = "center"
+    if (horizontal or vertical) and type_match and color_match:
+        points = {str(c.object_id): np.asarray(c.quad, dtype=np.float32).mean(axis=0) for c in ordered}
+        xs = [float(p[0]) for p in points.values()]
+        ys = [float(p[1]) for p in points.values()]
+        target_x = (min(xs) if horizontal == "left" else max(xs) if horizontal == "right"
+                    else 0.5 * (min(xs) + max(xs)) if horizontal == "center" else None)
+        target_y = (min(ys) if vertical == "top" else max(ys) if vertical == "bottom"
+                    else 0.5 * (min(ys) + max(ys)) if vertical == "center" else None)
+        x_scale = max(max(xs) - min(xs), 1.0)
+        y_scale = max(max(ys) - min(ys), 1.0)
+        selected = min(ordered, key=lambda c: (
+            (abs(float(points[str(c.object_id)][0]) - target_x) / x_scale if target_x is not None else 0.0)
+            + (abs(float(points[str(c.object_id)][1]) - target_y) / y_scale if target_y is not None else 0.0)
+        ))
+        return selected, "explicit_position"
+
+    ordinal = None
+    for number, words in ((1, ("first", "1st", "الأولى", "الاولى", "الأول", "الاول")),
+                          (2, ("second", "2nd", "الثانية", "التانية", "الثاني", "التاني")),
+                          (3, ("third", "3rd", "الثالثة", "التالتة", "الثالث", "التالت"))):
+        if any(word in text for word in words):
+            ordinal = number
+            break
+    if ordinal is not None and ordered and type_match and color_match:
+        index = min(ordinal - 1, len(ordered) - 1)
+        return ordered[index], "explicit_ordinal"
+
+    if allow_color_only and color and pool and type_match and color_match:
+        return max(pool, key=lambda c: float(by_id.get(str(c.object_id), {}).get("visible_color_ratios", {}).get(color, 0))), "explicit_color"
+
+    # Exact surface-name matches are deterministic, but semantic visual descriptions are left to Agent 2.
+    if requested:
+        if len(pool) == 1 and color_match:
+            return pool[0], "explicit_surface_type"
+    return None, None
+
+
+def _resolve_prompt_candidate(prompt: str, candidates: list, video_path: Path, agent2,
+                              agent2_result: dict, frame_w: int, frame_h: int,
+                              agent1_data: Optional[dict] = None):
+    """Use explicit visual cues, then Agent 2 semantic grounding, then best viable fit."""
+    original_count = len(candidates)
+    candidates = _deduplicate_prompt_screens(candidates, prompt)
+    if original_count != len(candidates):
+        print(f"[PROMPT] Collapsed overlapping detections: {original_count} -> {len(candidates)} unique screen(s).")
+    payload = _prompt_candidate_payload(candidates, frame_w, frame_h)
+    needs_visual_caption = _prompt_requires_visual_caption(prompt)
+    selected, method = _deterministic_prompt_match(
+        prompt, candidates, payload, allow_color_only=not needs_visual_caption
+    )
+
+    if selected is None and _prompt_color(prompt) and not needs_visual_caption:
+        print("[PROMPT] Measuring candidate screen colors (caption model skipped)...")
+        payload = _enrich_prompt_candidates(
+            candidates, video_path, agent2, agent2_result, frame_w, frame_h, agent1_data,
+            generate_captions=False,
+        )
+        selected, method = _deterministic_prompt_match(
+            prompt, candidates, payload, allow_color_only=not needs_visual_caption
+        )
+
+    if selected is None and needs_visual_caption:
+        print(f"[PROMPT] Prompt describes visual content; grounding across {len(candidates)} candidate(s)...")
+        payload = _enrich_prompt_candidates(
+            candidates, video_path, agent2, agent2_result, frame_w, frame_h, agent1_data,
+            generate_captions=True,
+        )
+        selected, method = _deterministic_prompt_match(
+            prompt, candidates, payload, allow_color_only=False
+        )
+
+    if selected is not None:
+        interpretation = {
+            "intent_clear": True,
+            "confidence": 0.96,
+            "matched_candidate_ids": [str(selected.object_id)],
+            "target_description": f"the {selected.surface_type} selected by the prompt's {method.replace('_', ' ')} cue",
+            "reason": "The target was matched from detected surface geometry and visual evidence before considering placement suitability.",
+            "clarification_question": "",
+            "selection_method": method,
+        }
+        return selected, interpretation, payload
+
+    if not needs_visual_caption:
+        selected = candidates[0]
+        print(f"[PROMPT] No content/location detail to resolve; using Agent 3's top candidate {selected.object_id}.")
+        interpretation = {
+            "intent_clear": True,
+            "confidence": 0.35,
+            "matched_candidate_ids": [str(selected.object_id)],
+            "target_description": f"the best detected {selected.surface_type} candidate",
+            "reason": "The prompt named a surface but did not distinguish between matching candidates, so the best physically placeable surface was selected.",
+            "clarification_question": "",
+            "selection_method": "best_available_fallback",
+        }
+        return selected, interpretation, payload
+
+    interpretation = None
+    if agent2 is not None and hasattr(agent2, "interpret_placement_request"):
+        try:
+            interpretation = agent2.interpret_placement_request(
+                prompt.strip(), agent2_result or {}, payload
+            )
+        except Exception as exc:
+            interpretation = {
+                "intent_clear": False,
+                "confidence": 0.0,
+                "matched_candidate_ids": [],
+                "target_description": "",
+                "reason": f"Semantic matching was unavailable: {exc}",
+                "clarification_question": "",
+            }
+    if isinstance(interpretation, dict):
+        valid = {str(c.object_id): c for c in candidates}
+        for candidate_id in interpretation.get("matched_candidate_ids", []):
+            selected = valid.get(str(candidate_id))
+            if selected is not None:
+                interpretation["intent_clear"] = True
+                interpretation["selection_method"] = "agent2_semantic_match"
+                return selected, interpretation, payload
+
+    # A vague but usable prompt should still make progress. Agent 3's quality score
+    # is only the fallback when no prompt cue can distinguish available candidates.
+    selected = candidates[0]
+    interpretation = {
+        "intent_clear": True,
+        "confidence": 0.35,
+        "matched_candidate_ids": [str(selected.object_id)],
+        "target_description": f"the best detected {selected.surface_type} candidate",
+        "reason": "No candidate had a stronger match to the prompt, so the best physically placeable surface was selected.",
+        "clarification_question": "",
+        "selection_method": "best_available_fallback",
+    }
+    return selected, interpretation, payload
 
 
 def _agent2_mentions_display(agent2_result: dict) -> bool:
@@ -187,6 +606,17 @@ def _agent2_mentions_display(agent2_result: dict) -> bool:
             parts.extend(map(str, value if isinstance(value, list) else [value]))
     text = " ".join(parts).lower()
     return re.search(r"\b(tv|television|monitor|screen|display)\b", text) is not None
+
+
+def _prompt_mentions_display(prompt: Optional[str]) -> bool:
+    if not prompt:
+        return False
+    text = prompt.lower()
+    return any(term in text for term in (
+        "tv", "television", "monitor", "screen", "display", "billboard", "signboard", "hoarding",
+        "advertising board", "outdoor sign", "digital signage",
+        "شاشة", "شاشه", "تلفزيون", "تليفزيون", "مونيتور", "لوحة اعلانات", "لوحة إعلانات", "يافطة", "يفطة",
+    ))
 
 
 def _agent2_mentions_chroma_screen(agent2_result: dict) -> bool:
@@ -310,10 +740,13 @@ def _has_agent1_display(agent1_data: dict) -> bool:
     )
 
 
+def _has_ranked_display(candidates: list) -> bool:
+    display_names = {"tv", "television", "monitor", "screen", "display", "laptop", "tablet", "billboard", "signboard"}
+    return any(candidate.surface_type.strip().lower() in display_names for candidate in candidates)
+
+
 def _run_display_fallback(agent1_data: dict, agent2_result: dict, video_path: Path) -> tuple[int, Optional[str]]:
     """Augment Agent 1 when Agent 2 sees a display that Agent 1 missed."""
-    if not _agent2_mentions_display(agent2_result):
-        return 0, None
     try:
         added = 0
         if _agent2_mentions_chroma_screen(agent2_result):
@@ -416,7 +849,7 @@ async def process_video(
     # that the default Agent 1 pass misses (especially a chroma-green display).
     agent1_data = agent1_result.model_dump()
     process_warnings = []
-    if _agent2_mentions_display(agent2_result) and not _has_agent1_display(agent1_data):
+    if (_agent2_mentions_display(agent2_result) or _prompt_mentions_display(prompt)) and not _has_agent1_display(agent1_data):
         added, warning = _run_display_fallback(agent1_data, agent2_result, video_path)
         if added:
             print(f"Added {added} display candidate(s) using the targeted fallback.")
@@ -449,14 +882,39 @@ async def process_video(
     # --------------------------------------------------------
 
     agent3 = AdPlacerAgent()
+    selected_surface_id = None
+    prompt_interpretation = None
+    if prompt and prompt.strip():
+        print("[PROMPT] Resolving user prompt against detected surfaces...")
+        with FrameSource(video_path) as source:
+            prompt_candidates = agent3.rank_surfaces(
+                agent1_data,
+                agent3._scene_sections(agent2_result),
+                source.width,
+                source.height,
+            )
+            prompt_candidates = [
+                candidate for candidate in prompt_candidates
+                if candidate.surface_type.strip().lower() in PLACEMENT_SURFACE_TYPES
+            ]
+            if prompt_candidates:
+                selected_candidate, prompt_interpretation, _ = _resolve_prompt_candidate(
+                    prompt.strip(), prompt_candidates, video_path, agent2_instance,
+                    agent2_result, source.width, source.height, agent1_data,
+                )
+                selected_surface_id = str(selected_candidate.object_id)
+                print(f"[PROMPT] Selected candidate {selected_surface_id} using "
+                      f"{prompt_interpretation.get('selection_method', 'prompt match')}.")
 
+    print("Starting Agent 3 placement and video tracking...")
     result = agent3.run(
         ad_image_path=advertisement_path,
         video_path=video_path,
         render_video=True,
-        user_prompt=prompt,
+        user_prompt=None if selected_surface_id is not None else prompt,
         agent1_output_path=agent1_output_path,
-        agent2_output_path=agent2_output_path
+        agent2_output_path=agent2_output_path,
+        selected_surface_id=selected_surface_id,
     )
 
     # --------------------------------------------------------
@@ -469,6 +927,7 @@ async def process_video(
             "status": "failed",
             "job_id": job_id,
             "prompt": prompt,
+            "prompt_interpretation": prompt_interpretation,
             "message": result.blending_status.message,
             "warnings": process_warnings,
             "result": result.model_dump()
@@ -525,6 +984,7 @@ async def process_video(
         "status": "completed",
         "job_id": job_id,
         "prompt": prompt,
+        "prompt_interpretation": prompt_interpretation,
         "warnings": process_warnings,
 
         "output_video_url": output_video_url,
@@ -608,8 +1068,12 @@ def analyze_job(
             candidate for candidate in candidates
             if candidate.surface_type.strip().lower() in PLACEMENT_SURFACE_TYPES
         ]
-        # On high-resolution footage, Agent 1 can miss a TV that Agent 2 sees.
-        if not candidates:
+        # Do not let unrelated detections hide a missed screen from the targeted fallback.
+        needs_display_fallback = (
+            (_agent2_mentions_display(agent2_result) or _prompt_mentions_display(prompt))
+            and not _has_ranked_display(candidates)
+        )
+        if not candidates or needs_display_fallback:
             added, fallback_warning = _run_display_fallback(agent1_data, agent2_result, video_path)
             if added:
                 agent1_path.write_text(
@@ -632,21 +1096,11 @@ def analyze_job(
     prompt_interpreter_warning = None
     if mode == "direct":
         if prompt and prompt.strip() and candidates:
-            candidate_payload = _prompt_candidate_payload(candidates, frame_w, frame_h)
-            try:
-                interpretation = agent2_instance.interpret_placement_request(
-                    prompt.strip(), agent2_result, candidate_payload
-                )
-            except Exception as exc:
-                prompt_interpreter_warning = str(exc)
-                interpretation = {
-                    "intent_clear": False,
-                    "confidence": 0.0,
-                    "matched_candidate_ids": [],
-                    "target_description": "",
-                    "reason": "The request could not be matched reliably to a detected surface.",
-                    "clarification_question": "Choose a recommendation or name the surface more specifically.",
-                }
+            selected_candidate, interpretation, _ = _resolve_prompt_candidate(
+                prompt.strip(), candidates, video_path, agent2_instance, agent2_result,
+                frame_w, frame_h, agent1_data,
+            )
+            interpretation["matched_candidate_ids"] = [str(selected_candidate.object_id)]
         else:
             interpretation = {
                 "intent_clear": False,
@@ -657,8 +1111,8 @@ def analyze_job(
                 "clarification_question": "Name a surface such as a monitor, TV, poster, or billboard.",
             }
 
-    # Direct mode only needs previews when the prompt is ambiguous. Recommendation
-    # mode always returns the choices. Both use the same saved Agent 1/2 analysis.
+    # Prompt mode resolves a best candidate and runs directly; recommendation mode
+    # always returns the ranked surface choices.
     needs_recommendations = mode == "recommendation" or not interpretation or not interpretation["intent_clear"]
     recommendations = []
     if needs_recommendations and candidates:
@@ -690,9 +1144,15 @@ def analyze_job(
             ),
         )
         placement_response["prompt_interpretation"] = interpretation
-        placement_response["assistant_message"] = (
-            f"I understood your request and placed the ad on {interpretation['target_description'] or 'the matched surface'}."
-        )
+        if interpretation.get("selection_method") == "best_available_fallback":
+            placement_response["assistant_message"] = (
+                f"I placed the ad on {interpretation['target_description']}. "
+                "The requested detail did not match a detected surface, so I used the best available placement surface."
+            )
+        else:
+            placement_response["assistant_message"] = (
+                f"I matched your request and placed the ad on {interpretation['target_description'] or 'the selected surface'}."
+            )
         return placement_response
 
     if mode == "direct":
@@ -752,14 +1212,41 @@ def place_job(job_id: str, request: PlacementRequest):
         output_video_path=job_dir / "result.mp4",
     )
     placer = AdPlacerAgent(config)
+    selected_surface_id = request.selected_surface_id
+    prompt_interpretation = None
+    if request.mode == "direct" and selected_surface_id is None and request.prompt and request.prompt.strip():
+        agent1_data = json.loads(config.agent1_output_path.read_text(encoding="utf-8"))
+        agent2_result = json.loads(config.agent2_output_path.read_text(encoding="utf-8")) if config.agent2_output_path.exists() else {}
+        global agent2_instance
+        if agent2_instance is None:
+            try:
+                agent2_instance = ContextAnalyzerAgent(
+                    num_frames=8,
+                    aggregator_model_name="Qwen/Qwen2.5-0.5B-Instruct",
+                )
+            except Exception:
+                agent2_instance = None
+        video_path = job_dir / job_info["video"]
+        scene_sections = placer._scene_sections(agent2_result)
+        with FrameSource(video_path) as source:
+            candidates = placer.rank_surfaces(
+                agent1_data, scene_sections, source.width, source.height
+            )
+            candidates = [c for c in candidates if c.surface_type.strip().lower() in PLACEMENT_SURFACE_TYPES]
+            if candidates:
+                selected, prompt_interpretation, _ = _resolve_prompt_candidate(
+                    request.prompt.strip(), candidates, video_path, agent2_instance,
+                    agent2_result, source.width, source.height, agent1_data,
+                )
+                selected_surface_id = str(selected.object_id)
     result = placer.run(
         ad_image_path=job_dir / job_info["advertisement"],
         video_path=job_dir / job_info["video"],
         render_video=True,
-        user_prompt=request.prompt,
+        user_prompt=None if selected_surface_id is not None else request.prompt,
         agent1_output_path=config.agent1_output_path,
         agent2_output_path=config.agent2_output_path,
-        selected_surface_id=request.selected_surface_id,
+        selected_surface_id=selected_surface_id,
     )
     if not result.blending_status.success:
         job_info["status"] = "placement_failed"
@@ -786,6 +1273,7 @@ def place_job(job_id: str, request: PlacementRequest):
         "job_id": job_id,
         "mode": request.mode,
         "prompt": request.prompt,
+        "prompt_interpretation": prompt_interpretation,
         "selected_surface_id": result.selected_surface_id,
         "selected_frame_id": result.selected_frame_id,
         "placement_score": result.placement_metrics.get("selection_score"),

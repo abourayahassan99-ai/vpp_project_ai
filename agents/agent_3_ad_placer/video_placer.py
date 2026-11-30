@@ -81,6 +81,19 @@ def _find_ffmpeg() -> Optional[str]:
         return None
 
 
+def _start_h264_writer(exe: str, source_path: str, out_path: str, width: int, height: int, fps: float):
+    """Stream rendered BGR frames straight to H.264; avoids an intermediate MPEG-4 encode."""
+    cmd = [
+        exe, "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{width}x{height}",
+        "-framerate", f"{fps:.8g}", "-i", "pipe:0", "-i", str(source_path),
+        "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "ultrafast",
+        "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+        out_path,
+    ]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def _reencode_h264(tmp_path: str, source_path: str, out_path: str) -> bool:
     """Re-encode to H.264 (+ copy the source audio). False if no ffmpeg is available (output stays MPEG-4)."""
     exe = _find_ffmpeg()
@@ -89,7 +102,7 @@ def _reencode_h264(tmp_path: str, source_path: str, out_path: str) -> bool:
                        "Install ffmpeg or run `pip install imageio-ffmpeg`.")
         return False
     cmd = [exe, "-y", "-loglevel", "error", "-i", tmp_path, "-i", str(source_path),
-           "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+           "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
            "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", out_path]
     try:
         subprocess.run(cmd, check=True)
@@ -256,13 +269,30 @@ def place_ad_in_video(
     shared_aspect = anchors[0].aspect
 
     # 2. tracking: primary over the whole video, then one extra anchor per uncovered shot -------- #
+    tracking_started = time.perf_counter()
     tracker = PlanarSurfaceTracker(cfg)
+    def log_tracking_progress(label: str):
+        started = time.perf_counter()
+
+        def _log(done: int, span: int):
+            elapsed = max(time.perf_counter() - started, 1e-6)
+            rate = done / elapsed
+            remaining = max(0, span - done) / max(rate, 1e-6)
+            logger.info("Agent 3 tracking %s: %d/%d frames (%.1f%%, ~%.0fs left)",
+                        label, done, span, 100.0 * done / max(span, 1), remaining)
+
+        return _log
+
+    logger.info("Agent 3: tracking surface at %d x %d working resolution",
+                min(W, cfg.track_work_width), int(H * min(1.0, cfg.track_work_width / float(W))))
     primary = tracker.run(video_path, anchor_frame_idx, quad0, anchor_frame=anchor,
-                          exclude_interior=anchors[0].exclude_interior)
+                          exclude_interior=anchors[0].exclude_interior,
+                          progress=log_tracking_progress("primary"))
     results: List[Tuple[int, TrackResult]] = [(0, primary)]
     shot_log: List[Dict[str, Any]] = []
     cuts: List[int] = []
     if cfg.multi_anchor and anchor_candidates:
+        logger.info("Agent 3: checking for shot cuts")
         cuts = detect_cuts(video_path)
         cands = [c for c in anchor_candidates if c.get("polygon") is not None]
         for (s0, s1) in shot_ranges(cuts, total):
@@ -294,7 +324,8 @@ def place_ad_in_video(
                 aid = len(anchors)
                 anchors[aid] = _make_anchor(fr, fidx, q, ad_bgr, ad_alpha, surface_type, cfg, aspect=shared_aspect)
                 res = tracker.run(video_path, fidx, q, anchor_frame=fr, start_frame=s0, end_frame=s1,
-                                  exclude_interior=anchors[aid].exclude_interior)
+                                  exclude_interior=anchors[aid].exclude_interior,
+                                  progress=log_tracking_progress(f"shot {s0}-{s1}"))
                 results.append((aid, res))
                 nvis = sum(1 for o in res.opacity.values() if o > 0.5)
                 shot_log.append(dict(shot=[s0, s1], anchor_frame=fidx, visible_frames=nvis))
@@ -302,6 +333,7 @@ def place_ad_in_video(
                 if nvis > 0.3 * (s1 - s0 + 1):
                     break
     tr, source = _merge(results)
+    tracking_seconds = time.perf_counter() - tracking_started
     tr.metrics = dict(primary.metrics)
     if not tr.quads:
         raise PlacementError("Surface could not be tracked in this video (no frame passed validation).")
@@ -310,16 +342,27 @@ def place_ad_in_video(
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="adplace_")
     tmp_out = os.path.join(tmp_dir, "render.mp4")
-    writer = cv2.VideoWriter(tmp_out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+    encoder = None
+    writer = None
+    ffmpeg_exe = _find_ffmpeg() if reencode_h264 else None
+    if ffmpeg_exe:
+        try:
+            encoder = _start_h264_writer(ffmpeg_exe, video_path, output_path, W, H, fps)
+        except OSError as exc:
+            logger.warning("Could not start direct H.264 encoder (%s); falling back to MPEG-4.", exc)
+    if encoder is None:
+        writer = cv2.VideoWriter(tmp_out, cv2.VideoWriter_fourcc(*cfg.video_fourcc), fps, (W, H))
     dbg = cv2.VideoWriter(debug_video_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H)) if debug_video_path else None
-    if not writer.isOpened():
+    if writer is not None and not writer.isOpened():
         raise PlacementError(f"Could not create output video: {tmp_out}")
 
     cap = cv2.VideoCapture(str(video_path))
     n_drawn = n_occ = 0
+    render_started = time.perf_counter()
     last_end = min(total, cfg.video_max_frames) if cfg.video_max_frames else total
     f = 0
     cur_src = None
+    render_completed = False
     try:
         while f < last_end:
             ok, frame = cap.read()
@@ -350,7 +393,13 @@ def place_ad_in_video(
                 n_occ += int(mask is not None and info["blending"].get("occluded_fraction", 0) > 0.005)
             else:
                 cur_src = None
-            writer.write(out)
+            if encoder is not None:
+                try:
+                    encoder.stdin.write(out.tobytes())
+                except (BrokenPipeError, OSError) as exc:
+                    raise PlacementError(f"H.264 encoder stopped while writing frame {f}: {exc}") from exc
+            else:
+                writer.write(out)
             if dbg is not None:
                 d = out.copy()
                 if q is not None:
@@ -361,15 +410,39 @@ def place_ad_in_video(
                             (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
                 dbg.write(d)
             f += 1
+            if f % 120 == 0 or f == last_end:
+                logger.info("Rendering progress: %d/%d frames (%.1f%%)", f, last_end, 100.0 * f / max(last_end, 1))
+        render_completed = True
     finally:
         cap.release()
-        writer.release()
+        if writer is not None:
+            writer.release()
         if dbg is not None:
             dbg.release()
+        if encoder is not None and not render_completed:
+            if encoder.stdin is not None and not encoder.stdin.closed:
+                encoder.stdin.close()
+            if encoder.poll() is None:
+                encoder.terminate()
+            encoder.wait()
+            if encoder.stderr is not None:
+                encoder.stderr.close()
 
-    encoded = _reencode_h264(tmp_out, video_path, output_path) if reencode_h264 else False
-    if not encoded:
-        shutil.move(tmp_out, output_path)
+    render_seconds = time.perf_counter() - render_started
+    encoder_finalize_started = time.perf_counter()
+    encoded = False
+    if encoder is not None:
+        encoder.stdin.close()
+        stderr = encoder.stderr.read() if encoder.stderr is not None else b""
+        return_code = encoder.wait()
+        if return_code != 0:
+            raise PlacementError(f"H.264 encoding failed: {stderr.decode(errors='replace')[-1000:]}")
+        encoded = True
+    else:
+        encoded = _reencode_h264(tmp_out, video_path, output_path) if reencode_h264 else False
+        if not encoded:
+            shutil.move(tmp_out, output_path)
+    encoder_finalize_seconds = time.perf_counter() - encoder_finalize_started
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
     covered = sum(1 for o in tr.opacity.values() if o > 0.5)
@@ -382,7 +455,10 @@ def place_ad_in_video(
         anchors=[dict(id=i, frame=a.frame_idx, occlusion=a.note) for i, a in anchors.items()],
         extra_anchor_runs=shot_log, lighting=anchors[0].lighting, tracking=tr.metrics,
         output_video_path=output_path, h264=encoded,
-        encoder=("libx264" if encoded else "mpeg4 (no ffmpeg found - install ffmpeg or imageio-ffmpeg)"), total_seconds=round(time.perf_counter() - t_start, 2),
+        encoder=("libx264 ultrafast CRF18 direct stream" if encoded else "mpeg4 (no ffmpeg found - install ffmpeg or imageio-ffmpeg)"),
+        timing_seconds=dict(tracking=round(tracking_seconds, 2), render_and_stream=round(render_seconds, 2),
+                            encoder_finalize=round(encoder_finalize_seconds, 2), total=round(time.perf_counter() - t_start, 2)),
+        total_seconds=round(time.perf_counter() - t_start, 2),
     )
     logger.info("Placement done: %s", metrics)
     return metrics

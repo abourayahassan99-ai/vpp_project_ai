@@ -308,8 +308,11 @@ class PlanarSurfaceTracker:
         ww, wh = int(round(W * scale)), int(round(Hh * scale))
 
         def to_gray(img):
-            g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            return cv2.resize(g, (ww, wh), interpolation=cv2.INTER_AREA) if scale < 1 else g
+            # Shrink 4K color frames before grayscale conversion. Tracking still runs at the exact same
+            # configured work resolution; this avoids converting every full-resolution pixel to gray.
+            if scale < 1:
+                img = cv2.resize(img, (ww, wh), interpolation=cv2.INTER_AREA)
+            return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
         if anchor_frame is None:
             cap.set(cv2.CAP_PROP_POS_FRAMES, anchor_idx)
@@ -396,8 +399,8 @@ class PlanarSurfaceTracker:
                         raw_states[t] = REACQUIRE
                         logger.info("frame %d: surface re-acquired (%d inliers)", t, reg["n_in"])
                 t += 1
-                if progress and t % 200 == 0:
-                    progress(t, end)
+                if progress and ((t - start_frame) % 200 == 0 or t >= end):
+                    progress(t - start_frame, end - start_frame + 1)
                 continue
 
             # ---------------- TRACKING / DEGRADED / REACQUIRE: LK + anchored H ------- #
@@ -481,8 +484,8 @@ class PlanarSurfaceTracker:
                         records[t] = _Rec(pred, 0.0, "coast")
                         trailing.append(t)
             t += 1
-            if progress and t % 200 == 0:
-                progress(t, end)
+            if progress and ((t - start_frame) % 200 == 0 or t >= end):
+                progress(t - start_frame, end - start_frame + 1)
 
         cap.release()
         if c.track_backfill:
