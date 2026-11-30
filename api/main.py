@@ -4,7 +4,7 @@ import shutil
 import uuid
 import re
 from typing import Literal, Optional
-
+from fastapi.middleware.cors import CORSMiddleware
 import cv2
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -26,6 +26,26 @@ app = FastAPI(
     description="Virtual Product Placement AI API",
     version="1.0.0"
 )
+
+
+# ============================================================
+# CORS - FRONTEND CONNECTION
+# ============================================================
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",  # React + Vite
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",  # React
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 agent2_instance = None
 
 
@@ -89,18 +109,24 @@ def _candidate_explanation(candidate, rank: int) -> dict:
     if score < 60:
         risks.append("This candidate has a lower suitability score than the stronger options.")
     return {
-        "candidate_id": str(candidate.object_id),
-        "rank": rank,
-        "surface_type": candidate.surface_type,
-        "frame_id": candidate.frame_id,
-        "timestamp_sec": candidate.timestamp_sec,
-        "suitability_score": score,
-        "score_scale": "0-100; higher is a better fit",
-        "score_breakdown_points": points,
-        "detection_confidence": round(float(candidate.confidence), 3),
-        "reason": reason,
-        "risk_notes": risks,
-    }
+    "candidate_id": str(candidate.object_id),
+    "rank": rank,
+    "surface_type": candidate.surface_type,
+
+    # Add this
+    "polygon_points": np.asarray(
+        candidate.quad,
+        dtype=np.int32
+    ).reshape(-1, 2).tolist(),
+
+    "frame_id": candidate.frame_id,
+    "timestamp_sec": candidate.timestamp_sec,
+    "suitability_score": score,
+    "score_breakdown_points": points,
+    "detection_confidence": round(float(candidate.confidence), 3),
+    "reason": reason,
+    "risk_notes": risks,
+}
 
 
 def _make_recommendation_previews(
